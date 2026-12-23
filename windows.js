@@ -14,6 +14,11 @@
 // app never does.  How the two meet is Unkernel's own page's way
 // (web/src/wayland.ts and wayland/buffers.ts, MIT, Pooya Parsa), with
 // wland's own window manager instead of a desktop's.
+import { bubbles } from "./bubbles.js";
+import { desktop, frames, nameOf } from "./frames.js";
+import { ICONS } from "./handle.js";
+import { keyboard } from "./keyboard.js";
+
 const PORT = 1023;
 
 // The compositor's access to the apps' buffers.  In place where this
@@ -57,57 +62,84 @@ function buffers(shm) {
 	};
 }
 
-// windows(vm, { layer, list, phone, console }): the relay awaited, and its
-// apps shown in `layer`, an element over the console, which is there while
-// a window is in front.  `list` gets a button for the console and one for
-// each window, to switch between them (the power button's menu: a phone
-// has no room for a task bar); on a phone each window opens as large as
-// the screen.  console() gives the keyboard back to the console.
-export function windows(vm, { layer, list, phone, console: toConsole }) {
+// windows(vm, { layer, console }): the relay awaited, and its apps shown in
+// `layer`, an element over the console, which is seen and used where no
+// window is.  A window has the size its app chooses, and a frame unless its
+// app draws one: frames.js, moved, resized and closed by it, and minimized
+// to an icon (bubbles.js).  One that fills the screen, as a whole desktop in
+// its own compositor does, changes places with the console: the one behind
+// is an icon (the user, 2026-12-23: "maybe we just display the console as a
+// "minimized window" and when console is active the desktop is a "minimized
+// window"").  console() gives the keyboard back to the console.
+export function windows(vm, { layer, console: toConsole }) {
 	const listener = vm.vsock.listen(PORT);
 	let wl = null;
 	// The windows seen, by their keys, so that a new one is known.
 	const known = new Set();
-	const front = (on) => {
-		if (layer.hidden === !on) return;
-		layer.hidden = !on;
-		// Hidden, an app stops drawing, as one minimized does.
-		for (const w of wl.windows()) w.setVisible(on);
-		if (!on) {
-			wl.input.blur();
-			toConsole();
+	const icons = bubbles(layer);
+	let typing = null;
+	const type = () => (typing ??= keyboard(layer.querySelector(":scope > [contenteditable]")))();
+	const frame = frames(() => wl, layer, icons, type);
+	// The room for windows, told to the apps: a maximized one leaves the
+	// strip with the power button free (index.html's --strip), for its title.
+	const room = () => {
+		const strip = parseFloat(getComputedStyle(layer).getPropertyValue("--strip"));
+		wl.engine.setBounds(layer.clientWidth, layer.clientHeight - strip);
+	};
+	// A window new, or the layer another size (a phone turned, its keyboard
+	// opened): the window whole in the layer where it fits; and one larger
+	// than the layer asked, once, to be no larger (on a phone a little
+	// smaller, its edges in reach).
+	const met = new WeakSet();
+	let opened = 0;
+	const sized = new ResizeObserver((seen) => {
+		if (!wl || layer.hidden) return;
+		frame.resized();
+		const turned = seen.some((r) => r.target === layer);
+		if (turned) room();
+		for (const w of wl.view.windows()) {
+			const e = w.element, W = layer.clientWidth, H = layer.clientHeight;
+			if (!e.offsetWidth || w.maximized || w.fullscreen) continue;
+			const first = !met.has(e);
+			met.add(e);
+			const m = desktop() ? 0 : 48;
+			if (first && (e.offsetWidth > W - m || e.offsetHeight > H - m)) wl.engine.requestResize(w.conn, w.surface, Math.min(e.offsetWidth, W - m), Math.min(e.offsetHeight, H - m));
+			// (On a desktop from the right, where the console's lines seldom
+			// reach, each new one a step down and to the left.)
+			const step = 32 * (first ? opened++ % 6 : 0);
+			const [x, y] = first && desktop() ? [W - e.offsetWidth - 48 - step, 80 + step] : [e.offsetLeft, e.offsetTop];
+			if (first || (turned && !frame.moving())) frame.place(w, Math.max(0, Math.min(x, W - e.offsetWidth)), Math.max(0, Math.min(y, H - e.offsetHeight)));
 		}
-	};
-	const button = (text, pressed, act) => {
-		const b = document.createElement("button");
-		b.type = "button";
-		b.setAttribute("role", pressed === undefined ? "menuitem" : "menuitemradio");
-		if (pressed !== undefined) b.setAttribute("aria-checked", String(pressed));
-		b.textContent = text;
-		b.addEventListener("click", act);
-		return b;
-	};
+	});
+	sized.observe(layer);
+	let shown = 0;
 	const changed = () => {
 		if (!wl) return;
 		const all = wl.windows();
-		let opened = false;
 		for (const w of all) {
 			if (known.has(w.key)) continue;
 			known.add(w.key);
-			opened = true;
-			if (phone) w.setMaximized(true);
+			sized.observe(wl.view.windows().find((v) => v.key === w.key).element);
 		}
 		for (const k of known) if (!all.some((w) => w.key === k)) known.delete(k);
-		if (opened) front(true);
-		else if (!all.length) front(false);
-		list.hidden = !all.length;
-		// The one in front can be closed here: not every app draws a
-		// button for it.
-		const name = (w) => w.title || w.appId || "Untitled window";
-		const top = layer.hidden ? undefined : all.find((w) => w.focused);
-		list.replaceChildren(button("Console", layer.hidden, () => { front(false); changed(); }),
-			...all.map((w) => button(name(w), w === top, () => { front(true); w.raise(); changed(); })),
-			...top ? [button(`Close ${name(top)}`, undefined, () => top.close())] : []);
+		layer.hidden = !all.length;
+		// (The console's icon where the full screen's was, or will be: one
+		// place to tap, there and back.)
+		const full = all.filter((w) => w.fullscreen && !w.minimized), key = full.at(-1)?.key;
+		icons.sync([
+			...all.filter((w) => w.minimized).map((w) => ({ key: w.key, place: w.key, name: nameOf(w), act: () => w.raise() })),
+			...(key ? [{ key: `${key} console`, place: key, name: "Console", icon: ICONS.console, act: () => { for (const w of full) w.minimize(); } }] : []),
+			...(key && !desktop() ? [{ key: "keyboard", place: "keyboard", name: "Keyboard", icon: ICONS.keyboard, act: type }] : []),
+		], [...all.map((w) => w.key), "keyboard"]);
+		for (const w of wl.view.windows()) {
+			frame.dress(w);
+			w.element.classList.toggle("front", wl.input.focused(w.conn, w.surface));
+		}
+		// The last one gone, the console has the keyboard again.  (Not a
+		// phone's, which would open.)
+		const were = shown;
+		shown = all.filter((w) => !w.minimized).length;
+		if (were && !shown && desktop()) toConsole();
 	};
 	const start = async (first) => {
 		const W = await import("./wland/client.js");
@@ -127,9 +159,20 @@ export function windows(vm, { layer, list, phone, console: toConsole }) {
 			link: W.createStreamLink(conns),
 			buffers: buffers(vm.shm),
 			onWindowsChange: changed,
-			onEvent(e) { if (e.type === "error") console.warn(`wayland: ${e.detail}`); },
+			// Apps that let the compositor draw their frame are told it does.
+			decorations: "server",
+			// An app asks to be moved or resized by the pointer on it, or
+			// Alt is down as it is pressed.
+			interactive(ev, press) {
+				frame.pull(wl.view.window(ev.conn, ev.surface), press, ev.edges);
+				return true;
+			},
+			onEvent(e) {
+				if (e.type === "error") console.warn(`wayland: ${e.detail}`);
+				if (e.type === "commit") frame.commit(e);
+			},
 		});
-		layer.hidden = true;
+		room();
 		changed();
 	};
 	void (async () => {
@@ -145,7 +188,8 @@ export function windows(vm, { layer, list, phone, console: toConsole }) {
 	return () => {
 		wl?.dispose();
 		wl = null;
+		sized.disconnect();
 		listener.close();
-		layer.hidden = list.hidden = true;
+		layer.hidden = true;
 	};
 }
