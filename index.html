@@ -312,9 +312,10 @@ const wisp = new URL(new URLSearchParams(location.search).get("wisp") ?? WISP, l
 // takes up to 16.  Each is a thread of this browser's, on the pin's kernel
 // for several.  They share the machine's memory, which a browser allows
 // only on a page isolated from other origins, by two headers GitHub Pages
-// doesn't send: sw.js answers with them.  One processor, on the kernel for
-// one, where the browser doesn't isolate the page, and with a pin of
-// before 2026-12-25, which has no other kernel (cpus, KERNEL: boot's).
+// doesn't send: sw.js answers with them.  (With one, too: programs in
+// WebAssembly share their memories with a clock's thread.)  One processor,
+// on the kernel for one, where the browser doesn't isolate the page, and with
+// a pin of before 2026-12-25, which has no other kernel (cpus, KERNEL: boot's).
 const wanted = Math.min(16, Math.max(1, Math.floor(Number(new URLSearchParams(location.search).get("cpus") ?? navigator.hardwareConcurrency - 2)) || 1));
 let cpus = 1, KERNEL = "kernel";
 
@@ -1304,6 +1305,12 @@ async function upload(vm, c) {
 }
 
 // --- The boot -------------------------------------------------------------
+// A page that the browser had kept (its back/forward cache) and shows
+// again starts afresh: its machine was stopped when it was left
+// (pagehide, below), and the prompt that it shows is dead.  Or it never
+// had one: a first visit's first load, not isolated yet.
+addEventListener("pageshow", (e) => { if (e.persisted) location.reload(); });
+
 async function boot() {
 	// Not isolated: a load that sw.js didn't answer (a first visit, or a
 	// Shift+Reload): once more, through it.  Or one that an older sw.js
@@ -1312,7 +1319,7 @@ async function boot() {
 	await controlled();
 	const step = answered ? "newest" : "once", tried = sessionStorage.getItem("again");
 	if (crossOriginIsolated) sessionStorage.removeItem("again");
-	else if (wanted > 1 && tried !== step && tried !== "newest") {
+	else if (tried !== step && tried !== "newest") {
 		sessionStorage.setItem("again", step);
 		if (answered) await renewed();
 		return location.reload();
@@ -1525,13 +1532,16 @@ async function boot() {
 	// A phone hides a tab and may close it at any time: suspended at once
 	// (while running, not already, and worth keeping: typed into, or
 	// resumed; a machine nobody used boots again in seconds; and kept: a
-	// machine on a copy in memory has no disk to resume on).  A desktop's
+	// machine on a copy in memory has no disk to resume on).  Not one whose
+	// programs are WebAssembly's (programsMiB): each has a memory of its
+	// own, which no snapshot of the kernel's holds, so what is kept is the
+	// disk, written at once, and the machine boots again.  A desktop's
 	// hidden tab runs on (a build left running is the user's work): its
 	// writes are asked to reach the data disk (the guest's sync).  Shown
 	// again: a held machine goes on; a stopped one resumes, by a reload.
 	const mobile = isMobile();
 	const hide = () => {
-		if (mobile && kept && running && touched && !suspending) suspend();
+		if (mobile && kept && running && touched && !suspending && !pin.manifest.programsMiB) suspend();
 		else if (running && !suspending) vm.sync().catch(() => {});
 	};
 	addEventListener("visibilitychange", () => {
@@ -1547,11 +1557,15 @@ async function boot() {
 	addEventListener("beforeunload", (e) => {
 		if (!mobile && running && touched && !held) e.preventDefault();
 	});
-	// A page left (a reload too) stops its kernel: kept running in the
-	// back/forward cache, each load's 2 GiB machine stayed, and Chrome's
-	// fifth load in a tab hung.  A held machine's session is stored; any
-	// other loses what it hadn't written (about its last two seconds).
-	addEventListener("pagehide", () => { vm.stop().catch(() => {}); });
+	// A page that the browser keeps in its back/forward cache stops its
+	// kernel, which would run on there: each load's machine stayed, and
+	// Chrome's fifth load in a tab hung.  Any other page left (a reload)
+	// is the browser's to end.  A worker stopped by us just then left the
+	// whole page in the tab's memory, its machine too, at every other
+	// reload; after four, programs got no memory.  A held machine's
+	// session is stored; any other loses what it hadn't written (about
+	// its last two seconds).
+	addEventListener("pagehide", (e) => { if (e.persisted) vm.stop().catch(() => {}); });
 	// Stop and Restart ask the guest (its poweroff and reboot, nitro's:
 	// services stopped, the disk synced and unmounted), and if it hasn't
 	// gone in 30 s, the machine is stopped as a reload would (its writes

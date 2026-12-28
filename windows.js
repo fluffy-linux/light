@@ -15,6 +15,7 @@
 // (web/src/wayland.ts and wayland/buffers.ts, MIT, Pooya Parsa), with
 // wland's own window manager instead of a desktop's.
 import { bubbles } from "./bubbles.js";
+import { finger } from "./finger.js";
 import { desktop, frames, nameOf } from "./frames.js";
 import { ICONS } from "./handle.js";
 import { keyboard } from "./keyboard.js";
@@ -78,7 +79,7 @@ export function windows(vm, { layer, console: toConsole }) {
 	const known = new Set();
 	const icons = bubbles(layer);
 	let typing = null;
-	const type = () => (typing ??= keyboard(layer.querySelector(":scope > [contenteditable]")))();
+	const type = () => typing();
 	const frame = frames(() => wl, layer, icons, type);
 	// The room for windows, told to the apps: a maximized one leaves the
 	// strip with the power button free (index.html's --strip), for its title.
@@ -157,6 +158,10 @@ export function windows(vm, { layer, console: toConsole }) {
 		layer.hidden = false;
 		wl = await W.createWland({
 			container: layer,
+			// (Two of an app's pixels for one of the page's, at most: a
+			// phone's three would be slow to draw.  And the same as long as
+			// the page is open, as a whole desktop doesn't change its own.)
+			scale: Math.min(Math.ceil(devicePixelRatio), 2),
 			link: W.createStreamLink(conns),
 			buffers: buffers(vm.shm),
 			onWindowsChange: changed,
@@ -179,6 +184,8 @@ export function windows(vm, { layer, console: toConsole }) {
 				if (e.type === "commit") frame.commit(e);
 			},
 		});
+		finger(wl.engine, (conn, surface) => !!wl.view.window(conn, surface)?.fullscreen);
+		typing = keyboard(layer.querySelector(":scope > [contenteditable]"));
 		room();
 		changed();
 	};
